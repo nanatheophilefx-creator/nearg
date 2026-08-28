@@ -1,11 +1,15 @@
 //! Per-shard buffer of network-path receipt proofs awaiting verification.
 
 use super::storage::save_receipt_proof;
+use crate::spice::data_distributor_actor::{DataVerdict, SpiceDistributorDataVerdict};
+use crate::spice::data_manager::DataId;
+use near_async::messaging::Sender;
 use near_chain::Error;
 use near_chain::spice::core::SpiceCoreReader;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
-use near_primitives::types::{ChunkExecutionResult, ShardId};
+use near_primitives::spice::partial_data::SpiceDataCommitment;
+use near_primitives::types::{ChunkExecutionResult, ShardId, SpiceChunkId};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashMap;
@@ -14,16 +18,23 @@ use std::sync::Arc;
 /// Network-path receipt proofs buffered against their source block until that
 /// block's execution results land and the proofs can be verified. Keyed by
 /// source block hash. Local-path proofs never go here — they are already on disk.
+/// Each proof carries the commitment it decoded from, reported back to the
+/// distributor with the verification verdict.
 #[derive(Default)]
 pub(crate) struct UnverifiedReceiptTracker {
-    buffer: HashMap<CryptoHash, Vec<ReceiptProof>>,
+    buffer: HashMap<CryptoHash, Vec<(ReceiptProof, SpiceDataCommitment)>>,
 }
 
 impl UnverifiedReceiptTracker {
     /// Buffer a network-path receipt proof against its source block until that
     /// block's execution results land and the proof can be verified.
-    pub(crate) fn buffer(&mut self, source_block: CryptoHash, receipt_proof: ReceiptProof) {
-        self.buffer.entry(source_block).or_default().push(receipt_proof);
+    pub(crate) fn buffer(
+        &mut self,
+        source_block: CryptoHash,
+        receipt_proof: ReceiptProof,
+        commitment: SpiceDataCommitment,
+    ) {
+        self.buffer.entry(source_block).or_default().push((receipt_proof, commitment));
     }
 
     /// Number of source blocks with buffered receipts.
@@ -33,12 +44,14 @@ impl UnverifiedReceiptTracker {
     }
 
     /// Verify and persist any receipts buffered against `source_block` once its
-    /// execution results are available. Invalid proofs are dropped with a warning.
+    /// execution results are available. Each proof's verdict is reported to the
+    /// distributor; invalid proofs are dropped with a warning.
     pub(crate) fn try_drain(
         &mut self,
         chain_store: &ChainStoreAdapter,
         core_reader: &SpiceCoreReader,
         source_block: &CryptoHash,
+        verdict_sender: &Sender<SpiceDistributorDataVerdict>,
     ) -> Result<(), Error> {
         let block = match chain_store.get_block(source_block) {
             Ok(block) => block,
@@ -54,8 +67,15 @@ impl UnverifiedReceiptTracker {
         let Some(receipt_proofs) = self.buffer.remove(source_block) else {
             return Ok(());
         };
-        for receipt_proof in receipt_proofs {
-            match verify_receipt_proof(&receipt_proof, &execution_results) {
+        for (receipt_proof, commitment) in receipt_proofs {
+            let data_id = DataId::ReceiptProof {
+                source: SpiceChunkId {
+                    block_hash: *source_block,
+                    shard_id: receipt_proof.1.from_shard_id,
+                },
+                to_shard: receipt_proof.1.to_shard_id,
+            };
+            let verdict = match verify_receipt_proof(&receipt_proof, &execution_results) {
                 // Commit each proof in its own transaction: duplicate network
                 // deliveries share a key, so batching them would overwrite within
                 // one transaction. Separate commits make the writes idempotent.
@@ -63,13 +83,14 @@ impl UnverifiedReceiptTracker {
                     let mut store_update = chain_store.store().store_update();
                     save_receipt_proof(&mut store_update, source_block, &receipt_proof);
                     store_update.commit();
+                    DataVerdict::Verified
                 }
-                // TODO(spice): Notify spice data distributor about invalid receipts so it can ban
-                // or de-prioritize the node which sent them.
                 Err(err) => {
-                    tracing::warn!(target: "chunk_executor", ?err, %source_block, "encountered invalid receipts")
+                    tracing::warn!(target: "chunk_executor", ?err, %source_block, "encountered invalid receipts");
+                    DataVerdict::Failed
                 }
-            }
+            };
+            verdict_sender.send(SpiceDistributorDataVerdict { data_id, commitment, verdict });
         }
         Ok(())
     }

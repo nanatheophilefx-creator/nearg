@@ -37,6 +37,7 @@ use near_primitives::epoch_info::RngSeed;
 use near_primitives::errors::InvalidTxError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::{ChunkHash, PartialEncodedChunk};
+use near_primitives::spice::partial_data::SpiceDataCommitment;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::state_witness::ChunkStateWitness;
 use near_primitives::test_utils::create_test_signer;
@@ -901,9 +902,18 @@ impl TestEnv {
                     if id == executor_id {
                         continue;
                     }
+                    // This env bypasses real distribution, so there is no real
+                    // commitment; the verdict it would attribute goes to a noop
+                    // sender anyway.
+                    let commitment = SpiceDataCommitment {
+                        hash: CryptoHash::default(),
+                        root: CryptoHash::default(),
+                        encoded_length: 0,
+                    };
                     executor.handle_incoming_receipts(ExecutorIncomingUnverifiedReceipts {
                         block_hash,
                         receipt_proof: receipt_proof.clone(),
+                        commitment,
                     })
                 }
             }

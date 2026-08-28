@@ -35,6 +35,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::sandbox::state_patch::SandboxStatePatch;
 use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader};
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
+use near_primitives::spice::partial_data::SpiceDataCommitment;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::{CodeHash, ContractUpdates};
 use near_primitives::types::chunk_extra::ChunkExtra;
@@ -171,6 +172,7 @@ impl PerShardChunkExecutor {
             &self.chain_store,
             &self.core_reader,
             &prev_block_hash,
+            &self.data_distributor_adapter.data_verdict,
         ) {
             tracing::error!(target: "chunk_executor", ?err, %prev_block_hash, "failed to drain unverified receipts on processed block");
         }
@@ -190,9 +192,15 @@ impl PerShardChunkExecutor {
         &mut self,
         source_block: CryptoHash,
         receipt_proof: ReceiptProof,
+        commitment: SpiceDataCommitment,
     ) -> Result<(), Error> {
-        self.unverified_receipts.buffer(source_block, receipt_proof);
-        self.unverified_receipts.try_drain(&self.chain_store, &self.core_reader, &source_block)?;
+        self.unverified_receipts.buffer(source_block, receipt_proof, commitment);
+        self.unverified_receipts.try_drain(
+            &self.chain_store,
+            &self.core_reader,
+            &source_block,
+            &self.data_distributor_adapter.data_verdict,
+        )?;
         self.try_apply_pending();
         Ok(())
     }
@@ -203,7 +211,12 @@ impl PerShardChunkExecutor {
         &mut self,
         source_block: &CryptoHash,
     ) -> Result<(), Error> {
-        self.unverified_receipts.try_drain(&self.chain_store, &self.core_reader, source_block)?;
+        self.unverified_receipts.try_drain(
+            &self.chain_store,
+            &self.core_reader,
+            source_block,
+            &self.data_distributor_adapter.data_verdict,
+        )?;
         self.try_apply_pending();
         Ok(())
     }

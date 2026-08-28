@@ -21,6 +21,7 @@ use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::types::PeerManagerAdapter;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
+use near_primitives::spice::partial_data::SpiceDataCommitment;
 use near_primitives::types::{NumBlocks, ShardId};
 use near_store::ShardUId;
 use near_store::Store;
@@ -57,6 +58,9 @@ pub struct ChunkExecutorActor {
 pub struct ExecutorIncomingUnverifiedReceipts {
     pub block_hash: CryptoHash,
     pub receipt_proof: ReceiptProof,
+    /// Commitment the proof decoded from; carried back in the verification verdict so
+    /// the distributor can attribute it.
+    pub commitment: SpiceDataCommitment,
 }
 
 #[derive(Debug)]
@@ -377,7 +381,7 @@ impl near_async::messaging::Actor for ChunkExecutorActor {
 
 impl Handler<ExecutorIncomingUnverifiedReceipts> for ChunkExecutorActor {
     fn handle(&mut self, receipts: ExecutorIncomingUnverifiedReceipts) {
-        let ExecutorIncomingUnverifiedReceipts { block_hash, receipt_proof } = receipts;
+        let ExecutorIncomingUnverifiedReceipts { block_hash, receipt_proof, commitment } = receipts;
         tracing::debug!(
             target: "chunk_executor",
             %block_hash,
@@ -395,7 +399,7 @@ impl Handler<ExecutorIncomingUnverifiedReceipts> for ChunkExecutorActor {
             tracing::debug!(target: "chunk_executor", %block_hash, ?to_shard_id, "receipt for untracked shard; dropping");
             return;
         };
-        if let Err(err) = executor.handle_incoming_receipt(block_hash, receipt_proof) {
+        if let Err(err) = executor.handle_incoming_receipt(block_hash, receipt_proof, commitment) {
             tracing::error!(target: "chunk_executor", ?err, ?block_hash, "failed while handling incoming receipt");
         }
     }
